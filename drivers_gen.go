@@ -53,6 +53,12 @@ var driverList = map[string][]string{
 	"sybase": {
 		"github.com/thda/tds",
 	},
+	"sql_exporter": {
+		"github.com/go-sql-driver/mysql",
+		"github.com/lib/pq",
+		"github.com/denisenkom/go-mssqldb",
+		"github.com/sijms/go-ora/v2",
+	},
 	"all": {
 		"github.com/go-sql-driver/mysql",
 		"github.com/lib/pq",
@@ -72,7 +78,7 @@ func main() {
 
 	if args[0] == "all" {
 		for k := range driverList {
-			if k != "custom" {
+			if k != "custom" && k != "sql_exporter" {
 				enabledDrivers = append(enabledDrivers, driverList[k]...)
 			}
 		}

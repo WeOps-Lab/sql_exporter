@@ -21,7 +21,9 @@
 # 环境变量（可选）：
 #   GO=/path/to/go      指定 Go 工具链（默认自动探测）
 #   PLATFORMS=...       目标平台，逗号分隔（默认 linux/amd64,linux/arm64,windows/amd64）
-#   OUTPUT_DIR=...      产物目录（默认 ./dist）
+#   OUTPUT_DIR=...      产物目录（默认 ./dist；sql_exporter 四驱动包固定写到
+#                       monitor_plugin_backup/lite-exporter/by-probe/sql-exporter/）
+#   VERSION=...         覆盖版本号（仅试打包；正式版本仍等确认）
 
 set -euo pipefail
 
@@ -46,6 +48,7 @@ oceanbase   oceanbase  weops_oceanbase_exporter   OceanBase数据库监控探针
 sybase      sybase     weops_sybase_exporter      Sybase数据库监控探针
 vastbase    postgres   weops_vastbase_exporter    海量数据库监控探针
 polardb_pg  postgres   weops_polardb_pg_exporter  PolarDB(PG)数据库监控探针
+sql_exporter sql_exporter sql_exporter          自定义SQL四驱动探针(MySQL/SQLServer/Oracle/PostgreSQL)
 EOF
 
 # ---------- 日志 ----------
@@ -101,6 +104,7 @@ resolve_go() {
 }
 
 resolve_version() {
+  if [ -n "${VERSION:-}" ]; then printf '%s' "${VERSION}"; return; fi
   local tag
   tag="$(git -C "${ROOT_DIR}" describe --tags --exact-match 2>/dev/null || true)"
   if [ -n "${tag}" ]; then printf '%s' "${tag#v}"; return; fi
@@ -168,9 +172,120 @@ make_zip() {
   printf '%s' "${zipfile}"
 }
 
+# lite-exporter 四驱动包。产物只写 by-probe/sql-exporter/，不得清理整个 by-probe。
+# zip 布局对齐现有 by-probe 包：根目录 manifest.json + artifacts/{os}/{arch}。
+# Windows 按 Oracle 探针使用 artifacts/windows/x86_64.exe。
+# plugin/ 文件由 bk-lite 自定义 SQL 模板写入数据库，本仓库没有现成文件，不生成。
+# 版本号确认前不要做正式发布。
+LITE_PROBE_DIR="${ROOT_DIR}/monitor_plugin_backup/lite-exporter/by-probe/sql-exporter"
+LITE_COLLECTOR="SQL-Exporter"
+LITE_COLLECT_TYPE="exporter"
+LITE_EXECUTE_PARAMETERS='--web.listen-address 127.0.0.1:$LISTEN_PORT --collector.file %s'
+
+sha256_file() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+write_lite_manifest() {
+  local dest="$1" version="$2"
+  shift 2
+  local artifacts_json="" first=1 spec os arch rel src hash
+  for spec in "$@"; do
+    IFS='|' read -r os arch rel src <<< "${spec}"
+    hash="$(sha256_file "${dest}/${rel}")"
+    if [ "${first}" -eq 1 ]; then first=0; else artifacts_json+=$','; fi
+    artifacts_json+=$(printf '\n    {\n      "os": "%s",\n      "arch": "%s",\n      "file": "%s",\n      "sha256": "%s"\n    }' "${os}" "${arch}" "${rel}" "${hash}")
+  done
+  cat > "${dest}/manifest.json" <<EOF
+{
+  "schema_version": 1,
+  "collector": "${LITE_COLLECTOR}",
+  "collect_type": "${LITE_COLLECT_TYPE}",
+  "version": "${version}",
+  "execute_parameters": "${LITE_EXECUTE_PARAMETERS}",
+  "artifacts": [${artifacts_json}
+  ]
+}
+EOF
+}
+
+build_lite_binaries() {
+  local version="$1" bindir="$2"
+  local ldflags
+  ldflags="$(build_ldflags "${version}")"
+  rm -rf "${bindir}"; mkdir -p "${bindir}"
+  log "构建 linux/amd64"
+  ( cd "${ROOT_DIR}"
+    GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+      "${GO}" build -trimpath -ldflags "${ldflags}" -o "${bindir}/linux_amd64" ./cmd/sql_exporter )
+  log "构建 linux/arm64"
+  ( cd "${ROOT_DIR}"
+    GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
+      "${GO}" build -trimpath -ldflags "${ldflags}" -o "${bindir}/linux_arm64" ./cmd/sql_exporter )
+  log "构建 windows/amd64"
+  ( cd "${ROOT_DIR}"
+    GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
+      "${GO}" build -trimpath -ldflags "${ldflags}" -o "${bindir}/windows_amd64.exe" ./cmd/sql_exporter )
+}
+
+make_lite_zip() {
+  local stage="$1" zipfile="$2"
+  require_cmd zip
+  rm -f "${zipfile}"
+  ( cd "${stage}" && zip -qry "${zipfile}" manifest.json artifacts -x '*.DS_Store' )
+}
+
+stage_lite_zip() {
+  local version="$1" zipname="$2" bindir="$3"
+  shift 3
+  local stage="${OUTPUT_DIR}/.lite-stage/${zipname%.zip}"
+  local spec os arch rel src zipfile
+  rm -rf "${stage}"
+  mkdir -p "${stage}"
+  for spec in "$@"; do
+    IFS='|' read -r os arch rel src <<< "${spec}"
+    mkdir -p "${stage}/$(dirname "${rel}")"
+    cp "${bindir}/${src}" "${stage}/${rel}"
+  done
+  write_lite_manifest "${stage}" "${version}" "$@"
+  zipfile="${LITE_PROBE_DIR}/${zipname}"
+  make_lite_zip "${stage}" "${zipfile}"
+  BUILT+=("${zipfile}")
+}
+
+build_lite_package() {
+  local version="$1"
+  local work="${OUTPUT_DIR}/.lite-stage"
+  local bindir="${work}/bin"
+  log "打包 ${DISPLAY}  [db=${DB} profile=${PROFILE} plugin=${PLUGIN}]"
+  generate_drivers "${PROFILE}"
+  build_lite_binaries "${version}" "${bindir}"
+
+  mkdir -p "${LITE_PROBE_DIR}"
+  rm -f "${LITE_PROBE_DIR}"/sql-exporter-*.zip
+
+  stage_lite_zip "${version}" "sql-exporter-${version}-linux-amd64.zip" "${bindir}" \
+    "linux|x86_64|artifacts/linux/x86_64|linux_amd64"
+  stage_lite_zip "${version}" "sql-exporter-${version}-linux-arm64.zip" "${bindir}" \
+    "linux|arm64|artifacts/linux/arm64|linux_arm64"
+  stage_lite_zip "${version}" "sql-exporter-${version}-windows-amd64.zip" "${bindir}" \
+    "windows|x86_64|artifacts/windows/x86_64.exe|windows_amd64.exe"
+  stage_lite_zip "${version}" "sql-exporter-${version}-all.zip" "${bindir}" \
+    "linux|x86_64|artifacts/linux/x86_64|linux_amd64" \
+    "linux|arm64|artifacts/linux/arm64|linux_arm64" \
+    "windows|x86_64|artifacts/windows/x86_64.exe|windows_amd64.exe"
+
+  rm -rf "${work}"
+  log "完成: ${PLUGIN} -> ${LITE_PROBE_DIR}"
+}
+
 build_package() {
   local db="$1" version="$2"
   lookup "${db}" || die "未知数据库: ${db}（用 --list 查看）"
+  if [ "${DB}" = "sql_exporter" ]; then
+    build_lite_package "${version}"
+    return
+  fi
   [ -d "${BK_PKG_DIR}/${DB}" ] || die "缺少包目录: weops/pipe-tools/bk_pkg/${DB}"
   log "打包 ${DISPLAY}  [db=${DB} profile=${PROFILE} plugin=${PLUGIN}]"
   generate_drivers "${PROFILE}"
@@ -198,7 +313,11 @@ main() {
 
   local targets=() db
   if [ "${#args[@]}" -eq 0 ] || { [ "${#args[@]}" -eq 1 ] && [ "${args[0]}" = all-packages ]; }; then
-    while read -r db _; do targets+=("${db}"); done < <(registry_rows)
+    while read -r db _; do
+      # 四驱动 lite 包版本号确认前不纳入 all-packages，避免误打发布包。
+      [ "${db}" = sql_exporter ] && continue
+      targets+=("${db}")
+    done < <(registry_rows)
   else
     targets=("${args[@]}")
   fi
