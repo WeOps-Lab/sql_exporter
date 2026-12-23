@@ -21,7 +21,8 @@
 # 环境变量（可选）：
 #   GO=/path/to/go      指定 Go 工具链（默认自动探测）
 #   PLATFORMS=...       目标平台，逗号分隔（默认 linux/amd64,linux/arm64,windows/amd64）
-#   OUTPUT_DIR=...      产物目录（默认 ./dist）
+#   OUTPUT_DIR=...      产物目录（默认 ./dist；sql_exporter 四驱动包固定写到
+#                       monitor_plugin_backup/lite-exporter/by-probe/）
 
 set -euo pipefail
 
@@ -46,6 +47,7 @@ oceanbase   oceanbase  weops_oceanbase_exporter   OceanBase数据库监控探针
 sybase      sybase     weops_sybase_exporter      Sybase数据库监控探针
 vastbase    postgres   weops_vastbase_exporter    海量数据库监控探针
 polardb_pg  postgres   weops_polardb_pg_exporter  PolarDB(PG)数据库监控探针
+sql_exporter sql_exporter sql_exporter          自定义SQL四驱动探针(MySQL/SQLServer/Oracle/PostgreSQL)
 EOF
 
 # ---------- 日志 ----------
@@ -168,9 +170,109 @@ make_zip() {
   printf '%s' "${zipfile}"
 }
 
+# lite-exporter 四驱动包：单架构 zip + 全架构 zip，产物只放到
+# monitor_plugin_backup/lite-exporter/by-probe/<arch>/ ，zip 内不套架构目录。
+# 版本号确认前不要调用本函数做正式发布。
+LITE_OUTPUT_DIR="${ROOT_DIR}/monitor_plugin_backup/lite-exporter/by-probe"
+
+write_lite_manifest() {
+  local dest="$1" plugin="$2" version="$3" os="$4" arch="$5" binary="$6"
+  cat > "${dest}/manifest.json" <<EOF
+{
+  "plugin_id": "${plugin}",
+  "name": "${plugin}",
+  "version": "${version}",
+  "os": "${os}",
+  "arch": "${arch}",
+  "binary": "${binary}",
+  "executable_path": "/opt/fusion-collectors/bin/${binary}"
+}
+EOF
+}
+
+build_lite_binaries() {
+  local version="$1" bindir="$2"
+  local ldflags spec os arch ext out
+  ldflags="$(build_ldflags "${version}")"
+  rm -rf "${bindir}"; mkdir -p "${bindir}"
+  for spec in linux/amd64 linux/arm64 windows/amd64; do
+    IFS='/' read -r os arch <<< "${spec}"
+    ext=""; [ "${os}" = windows ] && ext=".exe"
+    out="${bindir}/sql_exporter_${os}_${arch}${ext}"
+    log "构建 ${os}/${arch} -> $(basename "${out}")"
+    ( cd "${ROOT_DIR}"
+      GOOS="${os}" GOARCH="${arch}" CGO_ENABLED=0 \
+        "${GO}" build -trimpath -ldflags "${ldflags}" -o "${out}" ./cmd/sql_exporter )
+  done
+}
+
+make_lite_zip() {
+  local stage="$1" zipfile="$2"
+  require_cmd zip
+  rm -f "${zipfile}"
+  ( cd "${stage}" && zip -q "${zipfile}" ./* -x '*.DS_Store' )
+}
+
+build_lite_package() {
+  local version="$1"
+  local work="${OUTPUT_DIR}/.lite-stage"
+  local bindir="${work}/bin"
+  local arch_dir zipfile
+  log "打包 ${DISPLAY}  [db=${DB} profile=${PROFILE} plugin=${PLUGIN}]"
+  generate_drivers "${PROFILE}"
+  build_lite_binaries "${version}" "${bindir}"
+
+  rm -rf "${LITE_OUTPUT_DIR}"
+  mkdir -p "${LITE_OUTPUT_DIR}/linux_x86_64" \
+           "${LITE_OUTPUT_DIR}/linux_arm64" \
+           "${LITE_OUTPUT_DIR}/windows" \
+           "${LITE_OUTPUT_DIR}/all"
+
+  # linux x86_64
+  arch_dir="${work}/linux_x86_64"; rm -rf "${arch_dir}"; mkdir -p "${arch_dir}"
+  cp "${bindir}/sql_exporter_linux_amd64" "${arch_dir}/sql_exporter"
+  write_lite_manifest "${arch_dir}" "${PLUGIN}" "${version}" "linux" "amd64" "sql_exporter"
+  zipfile="${LITE_OUTPUT_DIR}/linux_x86_64/sql_exporter.zip"
+  make_lite_zip "${arch_dir}" "${zipfile}"
+  BUILT+=("${zipfile}")
+
+  # linux arm64
+  arch_dir="${work}/linux_arm64"; rm -rf "${arch_dir}"; mkdir -p "${arch_dir}"
+  cp "${bindir}/sql_exporter_linux_arm64" "${arch_dir}/sql_exporter"
+  write_lite_manifest "${arch_dir}" "${PLUGIN}" "${version}" "linux" "arm64" "sql_exporter"
+  zipfile="${LITE_OUTPUT_DIR}/linux_arm64/sql_exporter.zip"
+  make_lite_zip "${arch_dir}" "${zipfile}"
+  BUILT+=("${zipfile}")
+
+  # windows
+  arch_dir="${work}/windows"; rm -rf "${arch_dir}"; mkdir -p "${arch_dir}"
+  cp "${bindir}/sql_exporter_windows_amd64.exe" "${arch_dir}/sql_exporter.exe"
+  write_lite_manifest "${arch_dir}" "${PLUGIN}" "${version}" "windows" "amd64" "sql_exporter.exe"
+  zipfile="${LITE_OUTPUT_DIR}/windows/sql_exporter.zip"
+  make_lite_zip "${arch_dir}" "${zipfile}"
+  BUILT+=("${zipfile}")
+
+  # all-arch: binaries keep distinct names, still no arch subdirectory
+  arch_dir="${work}/all"; rm -rf "${arch_dir}"; mkdir -p "${arch_dir}"
+  cp "${bindir}/sql_exporter_linux_amd64" "${arch_dir}/sql_exporter_linux_amd64"
+  cp "${bindir}/sql_exporter_linux_arm64" "${arch_dir}/sql_exporter_linux_arm64"
+  cp "${bindir}/sql_exporter_windows_amd64.exe" "${arch_dir}/sql_exporter.exe"
+  write_lite_manifest "${arch_dir}" "${PLUGIN}" "${version}" "all" "all" "sql_exporter"
+  zipfile="${LITE_OUTPUT_DIR}/all/sql_exporter.zip"
+  make_lite_zip "${arch_dir}" "${zipfile}"
+  BUILT+=("${zipfile}")
+
+  rm -rf "${work}"
+  log "完成: ${PLUGIN} -> ${LITE_OUTPUT_DIR}"
+}
+
 build_package() {
   local db="$1" version="$2"
   lookup "${db}" || die "未知数据库: ${db}（用 --list 查看）"
+  if [ "${DB}" = "sql_exporter" ]; then
+    build_lite_package "${version}"
+    return
+  fi
   [ -d "${BK_PKG_DIR}/${DB}" ] || die "缺少包目录: weops/pipe-tools/bk_pkg/${DB}"
   log "打包 ${DISPLAY}  [db=${DB} profile=${PROFILE} plugin=${PLUGIN}]"
   generate_drivers "${PROFILE}"
@@ -198,7 +300,11 @@ main() {
 
   local targets=() db
   if [ "${#args[@]}" -eq 0 ] || { [ "${#args[@]}" -eq 1 ] && [ "${args[0]}" = all-packages ]; }; then
-    while read -r db _; do targets+=("${db}"); done < <(registry_rows)
+    while read -r db _; do
+      # 四驱动 lite 包版本号确认前不纳入 all-packages，避免误打发布包。
+      [ "${db}" = sql_exporter ] && continue
+      targets+=("${db}")
+    done < <(registry_rows)
   else
     targets=("${args[@]}")
   fi

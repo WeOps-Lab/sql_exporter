@@ -38,6 +38,7 @@ var (
 	enableReload  = flag.Bool("web.enable-reload", false, "Enable reload collector data handler")
 	webConfigFile = flag.String("web.config.file", "", "[EXPERIMENTAL] TLS/BasicAuth configuration file path")
 	collectorFile = flag.String("collector.file", "", "SQL Exporter collector file path")
+	onceMode      = flag.Bool("once", false, "Execute collector queries once, print JSON to stdout, and exit")
 	logFormatJSON = flag.Bool("log.json", false, "[DEPRECATED] Set log output format to JSON")
 	logFormat     = flag.String("log.format", "logfmt", "Set log output format")
 	logLevel      = flag.String("log.level", "info", "Set log level")
@@ -61,6 +62,14 @@ func main() {
 	// Show version and exit.
 	if *showVersion {
 		fmt.Println(version.Print(appName))
+		os.Exit(0)
+	}
+
+	// Debug-only one-shot execution: no HTTP listener, no config file writes.
+	if *onceMode {
+		if err := sql_exporter.RunOnce(*collectorFile, os.Stdout); err != nil {
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 
